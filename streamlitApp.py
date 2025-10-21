@@ -8,7 +8,7 @@ from google.oauth2.service_account import Credentials
 st.set_page_config(page_title="Excel Health & Nutrition", page_icon="💪", layout="wide")
 
 # Admin password
-ADMIN_PASSWORD = st.secrets.get("admin_password", "admin123")
+ADMIN_PASSWORD = st.secrets.get("admin_password")
 
 # Initialize session state
 if 'authenticated' not in st.session_state:
