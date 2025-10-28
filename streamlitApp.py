@@ -8,7 +8,7 @@ from google.oauth2.service_account import Credentials
 st.set_page_config(page_title="Excel Health & Nutrition", page_icon="💪", layout="wide")
 
 # Admin password
-ADMIN_PASSWORD = st.secrets.get("admin_password")
+ADMIN_PASSWORD = st.secrets.get("admin_password", "admin123")
 
 # Initialize session state
 if 'authenticated' not in st.session_state:
@@ -57,10 +57,12 @@ def load_bookings(_gc):
     try:
         sheet = _gc.open(st.secrets["sheet_name"])
         worksheet = sheet.worksheet("Bookings")
-        data = worksheet.get_all_records()
+        data = worksheet.get_all_values()
 
-        if data:
-            return pd.DataFrame(data)
+        if data and len(data) > 1:
+            # Use first row as headers
+            df = pd.DataFrame(data[1:], columns=data[0])
+            return df
         return pd.DataFrame(columns=['Booking_Time', 'Class_Name', 'Date', 'Student_Name', 'Student_Email'])
     except:
         return pd.DataFrame(columns=['Booking_Time', 'Class_Name', 'Date', 'Student_Name', 'Student_Email'])
@@ -98,6 +100,42 @@ def save_booking(gc, class_name, date, student_name, student_email):
         return False, "Class not found"
     except Exception as e:
         return False, f"Error: {str(e)}"
+
+
+def delete_booking(gc, row_index):
+    """Delete a booking from Google Sheets and restore available space"""
+    try:
+        sheet = gc.open(st.secrets["sheet_name"])
+        bookings_ws = sheet.worksheet("Bookings")
+
+        # Get the booking details before deleting
+        all_bookings = bookings_ws.get_all_values()
+        if row_index + 1 < len(all_bookings):  # +1 because we skip header
+            booking_row = all_bookings[row_index + 1]  # +1 to account for header row
+            class_name = booking_row[1]  # Class_Name column
+            date = booking_row[2]  # Date column
+
+            # Delete the booking row (row_index + 2 because: +1 for header, +1 for sheets 1-indexing)
+            bookings_ws.delete_rows(row_index + 2)
+
+            # Restore available space in Classes sheet
+            classes_ws = sheet.worksheet("Classes")
+            all_classes = classes_ws.get_all_values()
+
+            for idx, row in enumerate(all_classes[1:], start=2):
+                if row[0] == class_name and row[1] == date:
+                    current_spaces = int(row[3])
+                    max_capacity = int(row[4])
+                    if current_spaces < max_capacity:
+                        classes_ws.update_cell(idx, 4, current_spaces + 1)
+                    break
+
+            st.cache_data.clear()
+            return True, "Booking deleted successfully!"
+        else:
+            return False, "Booking not found"
+    except Exception as e:
+        return False, f"Error deleting booking: {str(e)}"
 
 
 def save_classes_to_sheet(gc, df):
@@ -372,13 +410,10 @@ elif st.session_state.page == "admin":
     with tab1:
         st.markdown("### Current Classes")
 
-        df = load_classes(gc)  # This returns a DataFrame with 'Date' as datetime.datetime
+        df = load_classes(gc)
 
         if not df.empty:
             display_df = df.copy()
-
-            # ✅ FIX: Convert the datetime.datetime objects to datetime.date objects.
-            # This is the native type that Streamlit's DateColumn expects.
             display_df['Date'] = display_df['Date'].dt.date
 
             edited_df = st.data_editor(
@@ -387,7 +422,7 @@ elif st.session_state.page == "admin":
                 width='stretch',
                 column_config={
                     "Class_Name": st.column_config.TextColumn("Class Name", required=True),
-                    "Date": st.column_config.DateColumn("Date", required=True),  # This is now compatible
+                    "Date": st.column_config.DateColumn("Date", required=True),
                     "Time": st.column_config.TextColumn("Time", required=True),
                     "Available_Spaces": st.column_config.NumberColumn("Available Spaces", min_value=0),
                     "Max_Capacity": st.column_config.NumberColumn("Max Capacity", min_value=1),
@@ -396,7 +431,6 @@ elif st.session_state.page == "admin":
             )
 
             if st.button("💾 Save Changes", type="primary"):
-                # ✅ IMPORTANT: Convert the edited date objects back to pandas datetime
                 edited_df['Date'] = pd.to_datetime(edited_df['Date'])
                 if save_classes_to_sheet(gc, edited_df):
                     st.success("Classes updated successfully!")
@@ -409,7 +443,9 @@ elif st.session_state.page == "admin":
 
         bookings_df = load_bookings(gc)
 
-        if not bookings_df.empty:
+        if bookings_df is None or bookings_df.empty:
+            st.info("No bookings yet.")
+        else:
             col1, col2 = st.columns(2)
             with col1:
                 if 'Class_Name' in bookings_df.columns:
@@ -420,17 +456,63 @@ elif st.session_state.page == "admin":
                     if filter_class:
                         bookings_df = bookings_df[bookings_df['Class_Name'].isin(filter_class)]
 
-            st.dataframe(bookings_df, width='stretch')
+            with col2:
+                search_email = st.text_input("🔍 Search by Email")
+                if search_email:
+                    bookings_df = bookings_df[
+                        bookings_df['Student_Email'].str.contains(search_email, case=False, na=False)]
 
-            csv = bookings_df.to_csv(index=False)
-            st.download_button(
-                "📥 Download Bookings (CSV)",
-                csv,
-                "bookings.csv",
-                "text/csv"
-            )
-        else:
-            st.info("No bookings yet.")
+            st.markdown("---")
+
+            if bookings_df.empty:
+                st.info("No bookings match your filters.")
+            else:
+                # Display bookings with delete option
+                bookings_display = bookings_df.copy().reset_index(drop=True)
+
+                for display_idx, row in bookings_display.iterrows():
+                    col1, col2, col3, col4, col5 = st.columns([2, 2, 2, 2, 1])
+
+                    with col1:
+                        st.write(f"{row['Student_Name']}")
+                    with col2:
+                        st.write(row['Student_Email'])
+                    with col3:
+                        st.write(f"{row['Class_Name']}")
+                    with col4:
+                        st.write(f"{row['Date']} - Booked: {row['Booking_Time']}")
+                    with col5:
+                        # Find the actual row number in the original sheet
+                        original_bookings = load_bookings(gc)
+                        actual_row_idx = None
+
+                        for orig_idx, orig_row in original_bookings.iterrows():
+                            if (orig_row['Student_Email'] == row['Student_Email'] and
+                                    orig_row['Class_Name'] == row['Class_Name'] and
+                                    orig_row['Date'] == row['Date'] and
+                                    orig_row['Booking_Time'] == row['Booking_Time']):
+                                actual_row_idx = orig_idx
+                                break
+
+                        if actual_row_idx is not None and st.button("🗑️", key=f"delete_{display_idx}",
+                                                                    help="Delete this booking"):
+                            success, message = delete_booking(gc, actual_row_idx)
+                            if success:
+                                st.success(message)
+                                st.rerun()
+                            else:
+                                st.error(message)
+
+                    st.markdown("---")
+
+                # Download option
+                csv = bookings_df.to_csv(index=False)
+                st.download_button(
+                    "📥 Download Bookings (CSV)",
+                    csv,
+                    "bookings.csv",
+                    "text/csv"
+                )
 
     with tab3:
         st.markdown("### Quick Add Class")
