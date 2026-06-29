@@ -1,8 +1,21 @@
 import streamlit as st
 import pandas as pd
 from datetime import datetime, timedelta
+from io import BytesIO
 import gspread
 from google.oauth2.service_account import Credentials
+
+from booking_logic import (
+    parse_date,
+    date_key,
+    bookings_df_from_values,
+    count_bookings,
+    is_duplicate_booking,
+    compute_availability,
+    rows_after_bulk_delete,
+    time_sort_key,
+    availability_status,
+)
 
 # Page config
 st.set_page_config(page_title="Excel Health & Nutrition", page_icon="💪", layout="wide")
@@ -34,7 +47,10 @@ def get_gsheets_connection():
     return gspread.authorize(credentials)
 
 
-@st.cache_data(ttl=10)
+# Same long-TTL rationale as load_bookings: writes clear the cache, so the TTL only
+# guards against direct sheet edits. A short TTL caused needless Sheets refetches on
+# every admin rerun (the Manage Classes tab body runs on each selection rerun too).
+@st.cache_data(ttl=600)
 def load_classes(_gc):
     """Load classes from Google Sheets"""
     try:
@@ -51,30 +67,64 @@ def load_classes(_gc):
         return pd.DataFrame(columns=['Class_Name', 'Date', 'Time', 'Available_Spaces', 'Max_Capacity', 'Instructor'])
 
 
-@st.cache_data(ttl=10)
+# Long TTL on purpose: every write path (save/delete/bulk-delete/import/add) calls
+# st.cache_data.clear(), so this cache is invalidated immediately on any change we make.
+# The TTL only guards against out-of-band edits made directly in the sheet, and a short
+# TTL made the admin "All Bookings" table refetch from Sheets on every row-selection
+# rerun (on_select="rerun"), freezing the page during multi-select. The Refresh button
+# also clears the cache for an on-demand resync.
+@st.cache_data(ttl=600)
 def load_bookings(_gc):
     """Load bookings from Google Sheets"""
     try:
         sheet = _gc.open(st.secrets["sheet_name"])
         worksheet = sheet.worksheet("Bookings")
-        data = worksheet.get_all_values()
-
-        if data and len(data) > 1:
-            # Use first row as headers
-            df = pd.DataFrame(data[1:], columns=data[0])
-            return df
-        return pd.DataFrame(columns=['Booking_Time', 'Class_Name', 'Date', 'Student_Name', 'Student_Email'])
-    except:
-        return pd.DataFrame(columns=['Booking_Time', 'Class_Name', 'Date', 'Student_Name', 'Student_Email'])
+        return bookings_df_from_values(worksheet.get_all_values())
+    except Exception:
+        return bookings_df_from_values([])
 
 
 def save_booking(gc, class_name, date, student_name, student_email):
-    """Save a booking to Google Sheets"""
+    """Save a booking to Google Sheets.
+
+    Capacity and duplicate checks derive from a fresh read of the Bookings sheet (the
+    source of truth) and run BEFORE the booking row is written, so a full / duplicate /
+    unknown class can never leave a phantom booking behind. Available_Spaces is then
+    recomputed from the booking count so the stored counter can't drift out of sync.
+    """
     try:
         sheet = gc.open(st.secrets["sheet_name"])
+        classes_ws = sheet.worksheet("Classes")
+        all_values = classes_ws.get_all_values()
 
-        # Add to Bookings sheet
+        # Find the class row. Match on parsed date, not the raw string, so a non-ISO
+        # sheet format (e.g. 6/28/2026) still matches the requested date.
+        target_date = parse_date(date)
+        match_idx = None
+        match_row = None
+        for idx, row in enumerate(all_values[1:], start=2):
+            if row[0] == class_name and parse_date(row[1]) == target_date:
+                match_idx = idx
+                match_row = row
+                break
+
+        if match_idx is None:
+            return False, "Class not found"
+
+        max_capacity = int(match_row[4])
+
+        # Availability + duplicate guard come from a FRESH (uncached) read of bookings.
         bookings_ws = sheet.worksheet("Bookings")
+        bookings_df = bookings_df_from_values(bookings_ws.get_all_values())
+
+        if is_duplicate_booking(bookings_df, class_name, date, student_email):
+            return False, "You've already booked this class"
+
+        booked = count_bookings(bookings_df, class_name, date)
+        if booked >= max_capacity:
+            return False, "No spaces available"
+
+        # All checks passed — record the booking, then self-heal Available_Spaces.
         bookings_ws.append_row([
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             class_name,
@@ -82,28 +132,17 @@ def save_booking(gc, class_name, date, student_name, student_email):
             student_name,
             student_email
         ])
+        classes_ws.update_cell(match_idx, 4, max(max_capacity - (booked + 1), 0))
 
-        # Update available spaces in Classes sheet
-        classes_ws = sheet.worksheet("Classes")
-        all_values = classes_ws.get_all_values()
-
-        for idx, row in enumerate(all_values[1:], start=2):
-            if row[0] == class_name and row[1] == date:
-                current_spaces = int(row[3])
-                if current_spaces > 0:
-                    classes_ws.update_cell(idx, 4, current_spaces - 1)
-                    st.cache_data.clear()
-                    return True, "Booking successful!"
-                else:
-                    return False, "No spaces available"
-
-        return False, "Class not found"
+        st.cache_data.clear()
+        return True, "Booking successful!"
     except Exception as e:
         return False, f"Error: {str(e)}"
 
 
 def delete_booking(gc, row_index):
-    """Delete a booking from Google Sheets and restore available space"""
+    """Delete a booking and recompute the class's Available_Spaces from the remaining
+    bookings, so the stored counter is self-healing and can't drift out of sync."""
     try:
         sheet = gc.open(st.secrets["sheet_name"])
         bookings_ws = sheet.worksheet("Bookings")
@@ -118,16 +157,16 @@ def delete_booking(gc, row_index):
             # Delete the booking row (row_index + 2 because: +1 for header, +1 for sheets 1-indexing)
             bookings_ws.delete_rows(row_index + 2)
 
-            # Restore available space in Classes sheet
+            # Recompute Available_Spaces from the bookings that remain.
+            remaining = bookings_df_from_values(bookings_ws.get_all_values())
+            booked = count_bookings(remaining, class_name, date)
+            target_date = parse_date(date)
             classes_ws = sheet.worksheet("Classes")
-            all_classes = classes_ws.get_all_values()
 
-            for idx, row in enumerate(all_classes[1:], start=2):
-                if row[0] == class_name and row[1] == date:
-                    current_spaces = int(row[3])
+            for idx, row in enumerate(classes_ws.get_all_values()[1:], start=2):
+                if row[0] == class_name and parse_date(row[1]) == target_date:
                     max_capacity = int(row[4])
-                    if current_spaces < max_capacity:
-                        classes_ws.update_cell(idx, 4, current_spaces + 1)
+                    classes_ws.update_cell(idx, 4, max(max_capacity - booked, 0))
                     break
 
             st.cache_data.clear()
@@ -136,6 +175,59 @@ def delete_booking(gc, row_index):
             return False, "Booking not found"
     except Exception as e:
         return False, f"Error deleting booking: {str(e)}"
+
+
+def delete_bookings_bulk(gc, row_indices):
+    """Delete several bookings at once, then recompute Available_Spaces for each affected
+    class from the bookings that remain — the same self-healing approach as delete_booking,
+    so the stored counter can't drift out of sync.
+
+    row_indices are 0-based positions into the Bookings data rows (sheet row = index + 2).
+    The whole sheet is rewritten once rather than deleted row-by-row, so shifting indices
+    can't corrupt the delete.
+    """
+    try:
+        sheet = gc.open(st.secrets["sheet_name"])
+        bookings_ws = sheet.worksheet("Bookings")
+        all_values = bookings_ws.get_all_values()
+        if len(all_values) <= 1:
+            return False, "No bookings to delete"
+
+        header, data_rows = all_values[0], all_values[1:]
+        kept, affected = rows_after_bulk_delete(data_rows, row_indices)
+        if not affected:
+            return False, "No valid bookings selected"
+
+        deleted_count = len(data_rows) - len(kept)
+
+        # Rewrite Bookings without the deleted rows (clear handles the row-count shrink).
+        bookings_ws.clear()
+        bookings_ws.update([header] + kept)
+
+        # Recompute Available_Spaces for each affected class from the remaining bookings.
+        remaining = bookings_df_from_values(bookings_ws.get_all_values())
+        classes_ws = sheet.worksheet("Classes")
+        all_classes = classes_ws.get_all_values()
+        for class_name, booked_date in affected:
+            booked = count_bookings(remaining, class_name, booked_date)
+            for idx, row in enumerate(all_classes[1:], start=2):
+                if str(row[0]).strip() == class_name and date_key(row[1]) == booked_date:
+                    max_capacity = int(row[4])
+                    classes_ws.update_cell(idx, 4, max(max_capacity - booked, 0))
+                    break
+
+        st.cache_data.clear()
+        return True, f"Deleted {deleted_count} booking(s)!"
+    except Exception as e:
+        return False, f"Error deleting bookings: {str(e)}"
+
+
+def bookings_to_excel(df):
+    """Serialize a bookings DataFrame to in-memory .xlsx bytes (nothing written to disk)."""
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Bookings")
+    return buffer.getvalue()
 
 
 def save_classes_to_sheet(gc, df):
@@ -270,6 +362,9 @@ if st.session_state.page == "booking":
         st.info("📋 No classes available yet. Check back soon!")
         st.stop()
 
+    # Availability is derived live from the Bookings sheet, not a stored counter.
+    df = compute_availability(df, load_bookings(gc))
+
     # Prepare data
     df['Date_Display'] = df['Date'].dt.strftime('%A, %B %d, %Y')
 
@@ -302,8 +397,13 @@ if st.session_state.page == "booking":
             (filtered_df['Date'].dt.date <= date_range[1])
             ]
 
-    filtered_df = filtered_df[filtered_df['Available_Spaces'] > 0]
-    filtered_df = filtered_df.sort_values('Date')
+    filtered_df = filtered_df[filtered_df['Available'] > 0]
+    filtered_df = (
+        filtered_df
+        .assign(_time_key=filtered_df['Time'].map(time_sort_key))
+        .sort_values(['Date', '_time_key'])
+        .drop(columns='_time_key')
+    )
 
     st.markdown("---")
     st.subheader("📅 Available Classes")
@@ -324,14 +424,17 @@ if st.session_state.page == "booking":
                     st.markdown(f"👨‍🏫 **Instructor:** {row['Instructor']}")
 
                 with col3:
-                    spaces = int(row['Available_Spaces'])
+                    spaces = int(row['Available'])
                     total = int(row['Max_Capacity'])
                     st.markdown(f"**Spaces:** {spaces}/{total}")
 
-                    if spaces > 5:
+                    status = availability_status(spaces, total)
+                    if status == 'available':
                         st.success("Available")
-                    else:
+                    elif status == 'limited':
                         st.warning("Limited spots")
+                    else:
+                        st.error("Sold out")
 
                 with col4:
                     if st.button("Book Now", key=f"book_{idx}"):
@@ -467,52 +570,59 @@ elif st.session_state.page == "admin":
             if bookings_df.empty:
                 st.info("No bookings match your filters.")
             else:
-                # Display bookings with delete option
-                bookings_display = bookings_df.copy().reset_index(drop=True)
+                st.caption("Tick rows (or the header box to select all), then delete or export them.")
 
-                for display_idx, row in bookings_display.iterrows():
-                    col1, col2, col3, col4, col5 = st.columns([2, 2, 2, 2, 1])
+                # Map each displayed row back to its sheet position BEFORE resetting the
+                # index: filtering preserves load_bookings' index, which is the sheet row
+                # position (row 0 -> sheet row 2). The table's selection is positional.
+                original_indices = bookings_df.index.tolist()
+                display_df = bookings_df.reset_index(drop=True)
 
-                    with col1:
-                        st.write(f"{row['Student_Name']}")
-                    with col2:
-                        st.write(row['Student_Email'])
-                    with col3:
-                        st.write(f"{row['Class_Name']}")
-                    with col4:
-                        st.write(f"{row['Date']} - Booked: {row['Booking_Time']}")
-                    with col5:
-                        # Find the actual row number in the original sheet
-                        original_bookings = load_bookings(gc)
-                        actual_row_idx = None
+                event = st.dataframe(
+                    display_df,
+                    width='stretch',
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="multi-row",
+                    key="bookings_table",
+                    column_order=["Student_Name", "Student_Email", "Class_Name", "Date", "Booking_Time"],
+                )
+                selected = event.selection["rows"]
 
-                        for orig_idx, orig_row in original_bookings.iterrows():
-                            if (orig_row['Student_Email'] == row['Student_Email'] and
-                                    orig_row['Class_Name'] == row['Class_Name'] and
-                                    orig_row['Date'] == row['Date'] and
-                                    orig_row['Booking_Time'] == row['Booking_Time']):
-                                actual_row_idx = orig_idx
-                                break
+                col_del, col_exp = st.columns(2)
+                with col_del:
+                    if st.button(f"🗑️ Delete Selected ({len(selected)})",
+                                 type="primary", disabled=not selected, width='stretch'):
+                        st.session_state['confirm_bulk_delete'] = True
+                with col_exp:
+                    st.download_button(
+                        f"📥 Export Selected ({len(selected)})",
+                        data=bookings_to_excel(display_df.iloc[selected]),
+                        file_name="bookings.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        disabled=not selected,
+                        width='stretch',
+                    )
 
-                        if actual_row_idx is not None and st.button("🗑️", key=f"delete_{display_idx}",
-                                                                    help="Delete this booking"):
-                            success, message = delete_booking(gc, actual_row_idx)
+                # Two-step confirmation, since bulk delete is destructive and frees spaces.
+                if st.session_state.get('confirm_bulk_delete') and selected:
+                    st.warning(f"Delete {len(selected)} booking(s)? This also frees their spaces "
+                               f"and can't be undone.")
+                    col_yes, col_no = st.columns(2)
+                    with col_yes:
+                        if st.button("✅ Confirm Delete", type="primary", width='stretch'):
+                            target_rows = [original_indices[p] for p in selected]
+                            success, message = delete_bookings_bulk(gc, target_rows)
+                            st.session_state['confirm_bulk_delete'] = False
                             if success:
                                 st.success(message)
                                 st.rerun()
                             else:
                                 st.error(message)
-
-                    st.markdown("---")
-
-                # Download option
-                csv = bookings_df.to_csv(index=False)
-                st.download_button(
-                    "📥 Download Bookings (CSV)",
-                    csv,
-                    "bookings.csv",
-                    "text/csv"
-                )
+                    with col_no:
+                        if st.button("Cancel", width='stretch'):
+                            st.session_state['confirm_bulk_delete'] = False
+                            st.rerun()
 
     with tab3:
         st.markdown("### Quick Add Class")
